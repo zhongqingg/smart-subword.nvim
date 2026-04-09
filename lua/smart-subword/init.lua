@@ -1,8 +1,18 @@
 local M = {}
 
+-- 获取插件自身的根目录路径
+local function get_plugin_root()
+  local str = debug.getinfo(1).source:sub(2) -- 获取当前文件的路径
+  -- 根据结构 lua/smart-subword/init.lua，向上退三级得到插件根目录
+  return vim.fn.fnamemodify(str, ":h:h:h")
+end
+
 -- 默认配置
 M.config = {
-  dict_dir = vim.fn.stdpath("config") .. "/dict",
+  -- 插件自带字典路径
+  builtin_dict_dir = get_plugin_root() .. "/dict",
+  -- 用户自定义字典路径 (放在 nvim 配置目录下)
+  user_dict_dir = vim.fn.stdpath("config") .. "/dict",
   user_dict_name = "append.txt",
 }
 
@@ -10,28 +20,38 @@ local dict_loaded = false
 local loading = false
 local load_callbacks = {}
 
--- ==================== 字典加载 ====================
+-- ==================== 后台异步加载字典 ====================
 local function load_dict_background()
   if dict_loaded or loading then return end
   loading = true
   
   vim.defer_fn(function()
     M.dict = {}
-    local files = vim.fn.glob(M.config.dict_dir .. "/*.txt", false, true)
     
-    for _, file in ipairs(files) do
-      local ok, lines = pcall(vim.fn.readfile, file)
-      if ok then
-        local is_append = file:match(M.config.user_dict_name .. "$")
-        for _, line in ipairs(lines) do
-          local trimmed = vim.trim(line)
-          if trimmed ~= "" and not trimmed:match("^#") then
-            local words = vim.split(trimmed:gsub("[, \t]+", " "), " ", { trimempty = true })
-            for _, w in ipairs(words) do
-              local word = w:lower()
-              if #word >= 2 then
-                local weight = is_append and 2 or 1
-                M.dict[word] = math.max(M.dict[word] or 0, weight)
+    -- 需要扫描的目录列表
+    local dirs_to_scan = { M.config.builtin_dict_dir, M.config.user_dict_dir }
+    local total = 0
+
+    for _, dir in ipairs(dirs_to_scan) do
+      if vim.fn.isdirectory(dir) == 1 then
+        local files = vim.fn.glob(dir .. "/*.txt", false, true)
+        for _, file in ipairs(files) do
+          local ok, lines = pcall(vim.fn.readfile, file)
+          if ok then
+            -- 判断是否是最高优词典
+            local is_append = file:match(M.config.user_dict_name .. "$")
+            for _, line in ipairs(lines) do
+              local trimmed = vim.trim(line)
+              if trimmed ~= "" and not trimmed:match("^#") then
+                local words = vim.split(trimmed:gsub("[, \t]+", " "), " ", { trimempty = true })
+                for _, w in ipairs(words) do
+                  local word = w:lower()
+                  if #word >= 2 then
+                    local weight = is_append and 2 or 1
+                    M.dict[word] = math.max(M.dict[word] or 0, weight)
+                    total = total + 1
+                  end
+                end
               end
             end
           end
@@ -41,6 +61,7 @@ local function load_dict_background()
     dict_loaded = true
     loading = false
     vim.schedule(function()
+      vim.notify("SmartSubword: 加载了 " .. total .. " 个词汇", vim.log.levels.INFO)
       for _, cb in ipairs(load_callbacks) do cb() end
       load_callbacks = {}
     end)
@@ -146,24 +167,23 @@ end
 function M.add_selection_to_dict()
   local v_pos, cur_pos = vim.fn.getpos("v"), vim.fn.getpos(".")
   local s_row, s_col, e_row, e_col = v_pos[2]-1, v_pos[3]-1, cur_pos[2]-1, cur_pos[3]
-  if s_row > e_row or (s_row == e_row and s_col > e_col) then s_row, e_row = e_row, s_row;
-  s_col, e_col = e_col,
-         s_col end
+  if s_row > e_row or (s_row == e_row and s_col > e_col) then s_row, e_row = e_row, s_row; s_col, e_col = e_col, s_col end
+  
+  local lines = vim.api.nvim_buf_get_text(0, s_row, s_col, e_row, e_col, {})
+  local word = vim.trim(table.concat(lines, "")):lower()
+  if #word < 2 or word:match("[%s%p]") then return end
 
-             local lines = vim.api.nvim_buf_get_text(0, s_row, s_col, e_row,
-                                                     e_col, {}) local word =
-                 vim.trim(table.concat(lines, ""))
-      : lower() if #word < 2 or
-                 word : match("[%s%p]") then return end
-
-                        if vim.fn.isdirectory(M.config.dict_dir) ==
-                     0 then vim.fn.mkdir(M.config.dict_dir, "p") end local f =
-                     io.open(M.config.dict_dir.."/"..M.config.user_dict_name,
-                             "a") if f then f : write(word.."\n"); f:close()
+  -- 重点：确保写入的是 user_dict_dir 而不是插件目录
+  if vim.fn.isdirectory(M.config.user_dict_dir) == 0 then vim.fn.mkdir(M.config.user_dict_dir, "p") end
+  local file_path = M.config.user_dict_dir .. "/" .. M.config.user_dict_name
+  
+  local f = io.open(file_path, "a")
+  if f then
+    f:write(word .. "\n"); f:close()
     if not M.dict then M.dict = {} end
     M.dict[word] = 2
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", true)
-    vim.notify("➕ SmartSubword: Added " .. word, vim.log.levels.INFO)
+    vim.notify("➕ SmartSubword: 已添加至用户词库 " .. word, vim.log.levels.INFO)
   end
 end
 
